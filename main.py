@@ -13,15 +13,20 @@ Speed design (least CPU time over repeated runs wins):
   soon as every distinct target of that source is settled.
 - Adjacency as per-node lists of (v, w) tuples; the heap holds one int per
   entry, (distance << 15) | node, so heapq compares plain ints (N <= 25000
-  < 2**15, distances are exact Python ints, no float anywhere).
+  < 2**15, distances are exact Python ints, no float anywhere). A target is
+  settled with a single dict pop, which both fetches its query list and
+  removes it, so a settled target is never looked up again.
 - The distance array is allocated once and reset only over nodes actually
   touched, via a touched list (avoids an O(N) clear per source, which
   matters on the many-sources test with ~300-460 sources).
 - When the largest edge weight is small (<= 64) Dial's bucket Dijkstra
   replaces the heap: bucket pops are O(1) list pops and every queued
   distance lies within [d_cur, d_cur + cmax], so a circular bucket array of
-  size cmax+1 is exact. Guarded by cmax*(N-1) <= 1_000_000 so the bucket
-  scan can never run away. Falls back to the heap otherwise.
+  size cmax+1 is exact. A bitmask over the buckets (a bit is set exactly
+  while its bucket holds nodes) finds the next non-empty bucket with bit
+  ops instead of a linear scan over empty buckets. Guarded by
+  cmax*(N-1) <= 1_000_000 so the bucket scan can never run away. Falls
+  back to the heap otherwise.
 - Pure stdlib; no third-party imports.
 """
 import os
@@ -34,69 +39,101 @@ DIAL_MAX_SPAN = 1000000
 
 
 def _dijkstra_heap(adj, s, tgts, ans, dist, touched):
+    # Classic lazy-deletion Dijkstra on int-encoded heap keys. A popped key
+    # is stale exactly when its distance exceeds the node's current best
+    # (dist only ever decreases, so a stale key is always larger, never
+    # smaller). Targets are settled with tgts.pop(u, None): one dict op
+    # fetches the query list and drops the target, so a settled target is
+    # never tested again. Stops as soon as every distinct target is settled.
     push, pop = heappush, heappop
     dist[s] = 0
     touched.append(s)
     need = len(tgts)
     heap = [s]
+    adj_l = adj
+    dist_l = dist
     while heap:
         key = pop(heap)
         u = key & 32767
         d = key >> 15
-        if d != dist[u]:
+        if d > dist_l[u]:
             continue
-        if u in tgts:
-            for qi in tgts[u]:
+        lst = tgts.pop(u, None)
+        if lst is not None:
+            for qi in lst:
                 ans[qi] = d
             need -= 1
             if need == 0:
                 return
-        for v, w in adj[u]:
+        for v, w in adj_l[u]:
             nd = d + w
-            if nd < dist[v]:
-                if dist[v] == INF:
+            if nd < dist_l[v]:
+                if dist_l[v] == INF:
                     touched.append(v)
-                dist[v] = nd
+                dist_l[v] = nd
                 push(heap, (nd << 15) | v)
 
 
 def _dijkstra_dial(adj, s, tgts, ans, dist, touched, cmax):
-    # Circular buckets of size cmax+1. Exact because every distance ever
-    # queued lies in [d_cur, d_cur + cmax]: a relaxation from a node at
-    # distance d adds at most cmax, and d_cur never decreases.
+    # Circular buckets of size cmax+1, tracked by a bitmask: bit b of mask
+    # is set exactly while buckets[b] holds nodes. Exact because every
+    # distance ever queued lies in [d_cur, d_cur + cmax]: a relaxation from
+    # a node at distance d adds at most cmax, and d_cur never decreases,
+    # so distance d always lands in bucket d % (cmax+1). The next bucket
+    # is found with bit ops on the mask -- the lowest set bit at or after
+    # cur, wrapping to the lowest set bit overall -- instead of scanning
+    # empty buckets one by one. Stops when every distinct target is
+    # settled, or when the mask empties (remaining targets unreachable).
     nb = cmax + 1
     buckets = [[] for _ in range(nb)]
     dist[s] = 0
     touched.append(s)
     buckets[0].append(s)
-    queued = 1
+    mask = 1
     need = len(tgts)
     cur = 0
     dcur = 0
-    while need and queued:
-        while not buckets[cur]:
-            cur += 1
-            if cur == nb:
-                cur = 0
-            dcur += 1
-        u = buckets[cur].pop()
-        queued -= 1
-        if dist[u] != dcur:
+    adj_l = adj
+    dist_l = dist
+    while need and mask:
+        bucket = buckets[cur]
+        if not bucket:
+            # Jump (cur, dcur) to the next non-empty bucket: the lowest
+            # set bit at or after cur, wrapping to the lowest set bit
+            # overall when none is ahead. Bit ops, no scan over empties.
+            m = mask >> cur
+            if m:
+                step = (m & -m).bit_length() - 1
+                cur += step
+                dcur += step
+            else:
+                step = (mask & -mask).bit_length() - 1
+                dcur += nb - cur + step
+                cur = step
+            bucket = buckets[cur]
+        u = bucket.pop()
+        if not bucket:
+            mask &= ~(1 << cur)
+        if dist_l[u] != dcur:
             continue
-        if u in tgts:
-            for qi in tgts[u]:
+        lst = tgts.pop(u, None)
+        if lst is not None:
+            for qi in lst:
                 ans[qi] = dcur
             need -= 1
             if need == 0:
                 return
-        for v, w in adj[u]:
+        for v, w in adj_l[u]:
             nd = dcur + w
-            if nd < dist[v]:
-                if dist[v] == INF:
+            if nd < dist_l[v]:
+                if dist_l[v] == INF:
                     touched.append(v)
-                dist[v] = nd
-                buckets[nd % nb].append(v)
-                queued += 1
+                dist_l[v] = nd
+                b = nd % nb
+                bl = buckets[b]
+                if not bl:
+                    mask |= 1 << b
+                bl.append(v)
 
 
 def solve(data):
